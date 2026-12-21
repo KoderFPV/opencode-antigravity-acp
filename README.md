@@ -128,6 +128,26 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
 
 ---
 
+## Optional OpenCode shell (Code Mode)
+
+To monitor a long-running command in OpenCode, enable `shell` in your existing plugin entry:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-antigravity-acp", "options": { "bridgeNativeTools": ["shell"] } }
+  ]
+}
+```
+
+In a new Code Mode session, try: **Use `oc/shell` to run `sleep 30` in the foreground.**
+Press **Ctrl+B** while it runs, then select the command in the **Shell** tab and press **Enter** to view output.
+`agy` can still choose its own `run_command`. Only commands started through `oc/shell` get these OpenCode controls.
+
+The option defaults to `[]`. Only `shell` is supported. Pure ACP stays unchanged, and the bridge rejects shell calls in Plan mode.
+OpenCode runs bridged commands with its own shell permissions and returns the tool result to Antigravity.
+Review your OpenCode `shell` rules before enabling this option, especially if you rely on the Antigravity sandbox.
+
 ## Native tool names
 
 Known `agy` tool calls show as native OpenCode cards by default. Only the displayed names and inputs change: `agy` still executes the tools and handles permissions. Unknown names with no recognized kind fall back to `acp_<name>` with raw inputs. Set `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` to use legacy names and raw inputs for all native calls.

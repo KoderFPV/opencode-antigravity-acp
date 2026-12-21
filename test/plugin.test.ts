@@ -188,6 +188,111 @@ describe("McpRelayServer", () => {
   })
 })
 
+describe("Opt-in OpenCode shell", () => {
+  const tool = { description: "local tool", input: { type: "object" } }
+  const tools = { shell: tool, bash: tool, edit: tool, read: tool, execute: tool }
+  const rawInput = { ServerName: "oc", ToolName: "shell", Arguments: { command: "pwd" } }
+
+  function setup(option: unknown) {
+    const ctx = makeMockCtx()
+    ctx.options = { bridgeNativeTools: option }
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory)
+    bridge.updateContextSnapshot("s", { systemText: "", agent: "build", tools })
+    const session = (bridge as any).sessions.get("s")
+    const names = () => [...session.contextSnapshot.mcpSafeToOriginal.keys()]
+    return { bridge, session, names, ctx }
+  }
+
+  test("only explicit shell opt-in changes the Code Mode catalog", async () => {
+    for (const option of [undefined, true, "shell", ["bash", "edit"]]) {
+      const { bridge, names } = setup(option)
+      expect(names()).toEqual(["execute"])
+      await bridge.disposeAll()
+    }
+    const { bridge, names } = setup(["shell", "read"])
+    try {
+      expect(names()).toEqual(["shell", "execute"])
+      await bridge.setCodeMode("s", false)
+      expect(names()).toEqual([])
+      await bridge.setCodeMode("s", true)
+      expect(names()).toEqual(["shell", "execute"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("direct shell calls require current opt-in, tool availability and a non-plan session", async () => {
+    for (const state of ["disabled", "pure", "missing", "plan", "plan-agent"]) {
+      const { bridge, session } = setup(state === "disabled" ? [] : ["shell"])
+      if (state === "pure") await bridge.setCodeMode("s", false)
+      if (state === "missing") bridge.updateContextSnapshot("s", { agent: "build", systemText: "", tools: {} })
+      if (state === "plan") session.mode = "plan"
+      if (state === "plan-agent") bridge.updateContextSnapshot("s", { agent: "plan", systemText: "", tools })
+      session.activeTurn = { promptSettled: false }
+      try {
+        const result = await (bridge as any).handleIncomingMcpCall("s", "shell", rawInput.Arguments, new AbortController().signal)
+        expect(result.isError).toBe(true)
+      } finally {
+        session.activeTurn = undefined
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test.each(["mcp_oc_shell", "call_mcp_tool"])("%s respects approval and only selects allow_once", async (name) => {
+    const { bridge, session, ctx } = setup(["shell"])
+    session.mode = "default"
+    const request = (options: unknown[]) => (bridge as any).handlePermissionRequest(session, {
+      toolCall: { name, rawInput }, options,
+    })
+    const always = { kind: "allow_always", optionId: "always" }
+    const once = { kind: "allow_once", optionId: "once" }
+    try {
+      expect(await request([always])).toEqual({ outcome: "cancelled" })
+      expect(await request([always, once])).toEqual({ outcome: "selected", optionId: "once" })
+      ctx.permission.assert = () => Effect.fail(new Error("denied"))
+      expect(await request([once])).toEqual({ outcome: "cancelled" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("lazy oc/shell updates do not block dispatch or hide other MCP servers", async () => {
+    const { bridge, session } = setup(["shell"])
+    const parts: any[] = []
+    const turn = session.activeTurn = {
+      activeNativeTools: new Map(), relayedUpdateIds: new Set(), pendingMcpCalls: new Map(),
+      dispatchedCallIds: new Set(), partSeq: 0, bufferedParts: [],
+      controller: { enqueue: (part: any) => parts.push(part), close: () => {} },
+    }
+    const update = (server: string) => (bridge as any).handleAcpUpdate(session, {
+      sessionUpdate: "tool_call", toolCallId: server, name: "call_mcp_tool",
+      rawInput: { ...rawInput, ServerName: server }, kind: "execute", status: "in_progress",
+    })
+    const abort = new AbortController()
+    try {
+      update("other")
+      expect(turn.activeNativeTools.has("other")).toBe(true)
+      ;(bridge as any).handleAcpUpdate(session, { sessionUpdate: "tool_call_update", toolCallId: "other", status: "completed" })
+      update("oc")
+      expect(turn.activeNativeTools.size).toBe(0)
+      const result = (bridge as any).handleIncomingMcpCall("s", "shell", rawInput.Arguments, abort.signal)
+      ;(bridge as any).tryFlushToolCalls(session, turn)
+      const calls = parts.filter((p) => p.type === "tool-call" && !p.providerExecuted)
+      expect(calls).toHaveLength(1)
+      expect(calls[0].toolName).toBe("shell")
+      expect(JSON.parse(calls[0].input)).toEqual(rawInput.Arguments)
+      abort.abort()
+      await result
+    } finally {
+      abort.abort()
+      clearTimeout(session.activeTurn?.flushTimer)
+      session.activeTurn = undefined
+      await bridge.disposeAll()
+    }
+  })
+})
+
 describe("SessionBridgeManager native ACP tool results", () => {
   test.each([0, 1, 2])("rejects late and %i queued relay calls after ACP settles while preserving dispatched results", async (count) => {
     let settle!: (value: any) => void

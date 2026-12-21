@@ -392,7 +392,7 @@ function enrichMcpToolDescription(toolName: string, rawDescription: string): str
 
 function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
-  includeNativeShadowed: boolean,
+  bridgeShell: boolean,
 ): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
   const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
@@ -400,16 +400,26 @@ function buildDescriptors(
 
   for (const [toolName, info] of Object.entries(tools)) {
     if (toolName === ACP_PROVIDER_ID) continue
-    if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
+    if (NATIVE_SHADOWED_TOOLS.has(toolName) && !(bridgeShell && toolName === "shell")) continue
     const safeName = sanitizeMcpToolName(toolName, used)
     mcpSafeToOriginal.set(safeName, toolName)
     mcpDescriptors.push({
       name: safeName,
-      description: enrichMcpToolDescription(toolName, info.description || ""),
+      description: toolName === "shell"
+        ? "Run a command in OpenCode. Use for commands the user wants to monitor in the Shell tab or move to the background with Ctrl+B."
+        : enrichMcpToolDescription(toolName, info.description || ""),
       inputSchema: info.input,
     })
   }
   return { mcpDescriptors, mcpSafeToOriginal }
+}
+
+// agy can report a lazy MCP call before the HTTP request reaches the relay.
+// Registering it as a native tool would block the very call it is waiting for.
+function isShellRelay(name: string, input: unknown): boolean {
+  if (name === "mcp_oc_shell") return true
+  if (name !== "call_mcp_tool" || !input || typeof input !== "object") return false
+  return "ServerName" in input && input.ServerName === "oc" && "ToolName" in input && input.ToolName === "shell"
 }
 
 /**
@@ -465,6 +475,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly bridgeShell: boolean
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -483,6 +494,8 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    const nativeTools = ctx.options?.bridgeNativeTools
+    this.bridgeShell = Array.isArray(nativeTools) && nativeTools.includes("shell")
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -746,7 +759,7 @@ export class SessionBridgeManager {
       return
     }
     const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false)
+      ? buildDescriptors(input.tools, this.bridgeShell)
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
@@ -952,7 +965,7 @@ export class SessionBridgeManager {
     s.codeModeEnabled = codeModeEnabled
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false)
+        ? buildDescriptors(s.contextSnapshot.tools, this.bridgeShell)
         : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
       s.contextSnapshot = {
         ...s.contextSnapshot,
@@ -1763,20 +1776,19 @@ export class SessionBridgeManager {
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
     const opts = params.options ?? []
-    const allowOpt =
-      opts.find(
-        (o) =>
-          o.kind === "allow_once" ||
-          o.kind === "allow_always" ||
-          o.optionId.includes("allow"),
-      ) ?? opts[0]
+    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
+    const shell = isShellRelay(toolName, params.toolCall?.rawInput)
+    if (shell && !this.canRelayShell(s)) return { outcome: "cancelled" }
+    const allowOpt = shell
+      ? opts.find((o) => o.kind === "allow_once")
+      : opts.find((o) => o.kind === "allow_once" || o.kind === "allow_always" || o.optionId.includes("allow")) ?? opts[0]
+    if (shell && !allowOpt) return { outcome: "cancelled" }
     const denyOpt = opts.find(
       (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
     )
 
-    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
-    // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
+    // Shell requests also go through the normal ACP approval path below.
+    if (!shell && toolName.startsWith("mcp_oc_")) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -1932,6 +1944,16 @@ export class SessionBridgeManager {
     return open.find((id) => /ask_question/i.test(turn.nativeToolText?.get(id) ?? ""))
   }
 
+  private canRelayShell(s: BridgeSession): boolean {
+    return (
+      this.bridgeShell &&
+      s.codeModeEnabled &&
+      s.mode !== "plan" &&
+      s.contextSnapshot?.agent !== "plan" &&
+      s.contextSnapshot?.mcpSafeToOriginal.get("shell") === "shell"
+    )
+  }
+
   private async handleIncomingMcpCall(
     sessionID: string,
     mcpToolName: string,
@@ -1948,6 +1970,10 @@ export class SessionBridgeManager {
     }
 
     const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
+    // tools/list is advisory. Reject direct and stale requests at dispatch too.
+    if (openCodeToolName === "shell" && !this.canRelayShell(s)) {
+      return { content: [{ type: "text", text: "OpenCode shell is unavailable in this session." }], isError: true }
+    }
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
 
     return new Promise<McpCallToolResult>((resolve) => {
@@ -2308,7 +2334,7 @@ export class SessionBridgeManager {
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        if (name.startsWith("mcp_oc_") || (this.canRelayShell(s) && isShellRelay(name, update.rawInput ?? update.args))) {
           turn.relayedUpdateIds.add(callId)
           return
         }
