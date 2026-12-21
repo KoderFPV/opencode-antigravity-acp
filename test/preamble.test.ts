@@ -94,6 +94,7 @@ const assistant = (value: string, acp = false): LanguageModelV3Prompt[number] =>
 })
 
 interface SharedBridgeState {
+  bridgeNativeTools?: string[]
   storage?: Map<string, string>
   prompts?: { id: string; blocks: readonly AcpContentBlock[] }[]
   newSessions?: string[]
@@ -112,6 +113,7 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
   let exit: () => void = () => {}
   let resumeWorks = true
   const bridge = new SessionBridgeManager({
+    options: { bridgeNativeTools: shared?.bridgeNativeTools },
     session: { get: () => Effect.succeed({ location: { directory } }) },
     storage: {
       get: (key: string) => Effect.sync(() => storage.get(key)),
@@ -173,6 +175,44 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
     }),
   }
 }
+
+test("shell opt-in adds one routing hint before the owner's optional preamble", async () => {
+  writeFileSync(preamblePath, "Owner instructions")
+  const { bridge, prompts, send } = mockBridge(undefined, { bridgeNativeTools: ["shell"] })
+  try {
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "", agent: "build", tools: { shell: { description: "shell", input: {} } },
+    })
+    await send([user("Run sleep 30")])
+    await send([user("Check git version")])
+    expect(prompts[0].blocks).toEqual([
+      expect.objectContaining({ type: "text", text: expect.stringContaining("oc/shell") }),
+      text("Owner instructions"),
+      text("Run sleep 30"),
+    ])
+    expect(prompts[1].blocks).toEqual([text("Check git version")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
+test.each(["default", "pure", "off", "missing", "plan"])("no shell hint: %s", async (state) => {
+  if (state === "off") process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+  const { bridge, prompts, send } = mockBridge(undefined, {
+    bridgeNativeTools: state === "default" ? undefined : ["shell"],
+  })
+  try {
+    if (state === "pure") await bridge.setCodeMode(sessionID, false)
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "", agent: state === "plan" ? "plan" : "build",
+      tools: state === "missing" ? {} : { shell: { description: "shell", input: {} } },
+    })
+    await send([user("Check git version")])
+    expect(prompts[0].blocks).toEqual([text("Check git version")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
 
 test("prepends only once per session/new, including warmed sessions and handoffs", async () => {
   writeFileSync(preamblePath, "{{SESSION_ID}} @ {{DIRECTORY}}")

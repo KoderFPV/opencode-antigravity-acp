@@ -69,6 +69,10 @@ class StaleAcpStartError extends Error {
   }
 }
 
+const SHELL_PREAMBLE =
+  "Use the oc/shell MCP tool for terminal commands instead of run_command so the user can monitor them in OpenCode and press Ctrl+B. " +
+  "Run in the foreground unless the user requests background execution. If denied or unavailable, stop and report it without retrying through another tool."
+
 const NATIVE_SHADOWED_TOOLS = new Set([
   "read",
   "write",
@@ -2885,6 +2889,9 @@ export class SessionBridgeManager {
             s.pendingPreambleSessionId = undefined
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+            if (bridge.canRelayShell(s) && process.env.ANTIGRAVITY_ACP_PREAMBLE !== "off") {
+              promptBlocks.unshift({ type: "text", text: SHELL_PREAMBLE })
+            }
           }
           const pending = proc.prompt(acpSessionId, promptBlocks)
           // Track the in-flight prompt so a follow-up turn waits for a
