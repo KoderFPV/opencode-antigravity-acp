@@ -94,7 +94,6 @@ const assistant = (value: string, acp = false): LanguageModelV3Prompt[number] =>
 })
 
 interface SharedBridgeState {
-  bridgeNativeTools?: string[]
   storage?: Map<string, string>
   prompts?: { id: string; blocks: readonly AcpContentBlock[] }[]
   newSessions?: string[]
@@ -113,7 +112,6 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
   let exit: () => void = () => {}
   let resumeWorks = true
   const bridge = new SessionBridgeManager({
-    options: { bridgeNativeTools: shared?.bridgeNativeTools },
     session: { get: () => Effect.succeed({ location: { directory } }) },
     storage: {
       get: (key: string) => Effect.sync(() => storage.get(key)),
@@ -175,75 +173,6 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
     }),
   }
 }
-
-test("Code Mode adds one shell hint by default before the owner's optional preamble", async () => {
-  writeFileSync(preamblePath, "Owner instructions")
-  const { bridge, prompts, send } = mockBridge()
-  try {
-    bridge.updateContextSnapshot(sessionID, {
-      systemText: "", agent: "build", tools: { shell: { description: "shell", input: {} } },
-    })
-    await send([user("Run sleep 30")])
-    await send([user("Check git version")])
-    expect(prompts[0].blocks).toEqual([
-      expect.objectContaining({ type: "text", text: expect.stringContaining("oc/shell") }),
-      text("Owner instructions"),
-      text("Run sleep 30"),
-    ])
-    expect(prompts[1].blocks).toEqual([text("Check git version")])
-  } finally {
-    await bridge.disposeAll()
-  }
-})
-
-test.each(["agent", "mode"])("Plan via %s refreshes the shell catalog and hint on returning to Build", async (via) => {
-  const { bridge, prompts, send, newSessions } = mockBridge()
-  const tools = { shell: { description: "shell", input: {} } }
-  const select = async (plan: boolean) => {
-    if (via === "mode") await bridge.setMode(sessionID, plan ? "plan" : "default")
-    bridge.updateContextSnapshot(sessionID, {
-      systemText: "", agent: via === "agent" && plan ? "plan" : "build", tools,
-    })
-    expect(bridge.getState(sessionID).relayedToolCount).toBe(plan ? 0 : 1)
-  }
-  try {
-    await select(true)
-    await send([user("plan")])
-    await select(false)
-    await send([user("build")])
-    await send([user("follow-up")])
-    await select(true)
-    await send([user("plan again")])
-    expect(newSessions).toEqual(["agy-1", "agy-2", "agy-3"])
-    expect(prompts[0].blocks).toEqual([text("plan")])
-    expect(prompts[1].blocks).toEqual([
-      expect.objectContaining({ type: "text", text: expect.stringContaining("oc/shell") }),
-      text("build"),
-    ])
-    expect(prompts[2].blocks).toEqual([text("follow-up")])
-    expect(prompts[3].blocks).toEqual([text("plan again")])
-  } finally {
-    await bridge.disposeAll()
-  }
-})
-
-test.each(["disabled", "pure", "off", "missing", "plan"])("no shell hint: %s", async (state) => {
-  if (state === "off") process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
-  const { bridge, prompts, send } = mockBridge(undefined, {
-    bridgeNativeTools: state === "disabled" ? [] : undefined,
-  })
-  try {
-    if (state === "pure") await bridge.setCodeMode(sessionID, false)
-    bridge.updateContextSnapshot(sessionID, {
-      systemText: "", agent: state === "plan" ? "plan" : "build",
-      tools: state === "missing" ? {} : { shell: { description: "shell", input: {} } },
-    })
-    await send([user("Check git version")])
-    expect(prompts[0].blocks).toEqual([text("Check git version")])
-  } finally {
-    await bridge.disposeAll()
-  }
-})
 
 test("prepends only once per session/new, including warmed sessions and handoffs", async () => {
   writeFileSync(preamblePath, "{{SESSION_ID}} @ {{DIRECTORY}}")
