@@ -221,15 +221,22 @@ describe("Opt-in OpenCode shell", () => {
     }
   })
 
-  test("direct shell calls require current opt-in, tool availability and a non-plan session", async () => {
+  test("unavailable shell is absent from the catalog and rejects approval and direct calls", async () => {
     for (const state of ["disabled", "pure", "missing", "plan", "plan-agent"]) {
       const { bridge, session } = setup(state === "disabled" ? [] : ["shell"])
       if (state === "pure") await bridge.setCodeMode("s", false)
       if (state === "missing") bridge.updateContextSnapshot("s", { agent: "build", systemText: "", tools: {} })
-      if (state === "plan") session.mode = "plan"
+      if (state === "plan") await bridge.setMode("s", "plan")
       if (state === "plan-agent") bridge.updateContextSnapshot("s", { agent: "plan", systemText: "", tools })
       session.activeTurn = { promptSettled: false }
       try {
+        expect(session.contextSnapshot.mcpDescriptors.map((t: { name: string }) => t.name)).not.toContain("shell")
+        for (const name of ["mcp_oc_shell", "call_mcp_tool"]) {
+          expect(await (bridge as any).handlePermissionRequest(session, {
+            toolCall: { name, rawInput },
+            options: [{ kind: "allow_once", optionId: "once" }],
+          })).toEqual({ outcome: "cancelled" })
+        }
         const result = await (bridge as any).handleIncomingMcpCall("s", "shell", rawInput.Arguments, new AbortController().signal)
         expect(result.isError).toBe(true)
       } finally {
@@ -239,7 +246,7 @@ describe("Opt-in OpenCode shell", () => {
     }
   })
 
-  test.each(["mcp_oc_shell", "call_mcp_tool"])("%s respects approval and only selects allow_once", async (name) => {
+  test.each(["mcp_oc_shell", "call_mcp_tool"])("%s only selects one-time approvals and refusals", async (name) => {
     const { bridge, session, ctx } = setup(["shell"])
     session.mode = "default"
     const request = (options: unknown[]) => (bridge as any).handlePermissionRequest(session, {
@@ -251,7 +258,14 @@ describe("Opt-in OpenCode shell", () => {
       expect(await request([always])).toEqual({ outcome: "cancelled" })
       expect(await request([always, once])).toEqual({ outcome: "selected", optionId: "once" })
       ctx.permission.assert = () => Effect.fail(new Error("denied"))
-      expect(await request([once])).toEqual({ outcome: "cancelled" })
+      const persistent = { kind: "reject_always", optionId: "deny_all" }
+      const reject = { kind: "reject_once", optionId: "no" }
+      for (const mode of ["default", "accept-edits"]) {
+        session.mode = mode
+        expect(await request([once])).toEqual({ outcome: "cancelled" })
+        expect(await request([once, persistent])).toEqual({ outcome: "cancelled" })
+        expect(await request([once, persistent, reject])).toEqual({ outcome: "selected", optionId: "no" })
+      }
     } finally {
       await bridge.disposeAll()
     }

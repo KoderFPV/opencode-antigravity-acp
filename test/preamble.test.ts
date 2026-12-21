@@ -196,6 +196,37 @@ test("shell opt-in adds one routing hint before the owner's optional preamble", 
   }
 })
 
+test.each(["agent", "mode"])("Plan via %s refreshes the shell catalog and hint on returning to Build", async (via) => {
+  const { bridge, prompts, send, newSessions } = mockBridge(undefined, { bridgeNativeTools: ["shell"] })
+  const tools = { shell: { description: "shell", input: {} } }
+  const select = async (plan: boolean) => {
+    if (via === "mode") await bridge.setMode(sessionID, plan ? "plan" : "default")
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "", agent: via === "agent" && plan ? "plan" : "build", tools,
+    })
+    expect(bridge.getState(sessionID).relayedToolCount).toBe(plan ? 0 : 1)
+  }
+  try {
+    await select(true)
+    await send([user("plan")])
+    await select(false)
+    await send([user("build")])
+    await send([user("follow-up")])
+    await select(true)
+    await send([user("plan again")])
+    expect(newSessions).toEqual(["agy-1", "agy-2", "agy-3"])
+    expect(prompts[0].blocks).toEqual([text("plan")])
+    expect(prompts[1].blocks).toEqual([
+      expect.objectContaining({ type: "text", text: expect.stringContaining("oc/shell") }),
+      text("build"),
+    ])
+    expect(prompts[2].blocks).toEqual([text("follow-up")])
+    expect(prompts[3].blocks).toEqual([text("plan again")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
 test.each(["default", "pure", "off", "missing", "plan"])("no shell hint: %s", async (state) => {
   if (state === "off") process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
   const { bridge, prompts, send } = mockBridge(undefined, {

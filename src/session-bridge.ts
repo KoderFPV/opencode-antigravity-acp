@@ -436,7 +436,8 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
+  // Plan can hide the shell even when OpenCode supplies identical tool schemas.
+  return `code:${snap.mcpSafeToOriginal.has("shell")}:${snap.toolSignature}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -729,6 +730,18 @@ export class SessionBridgeManager {
     return s
   }
 
+  private descriptorsFor(s: BridgeSession, agent: string, tools: SessionContextSnapshot["tools"]) {
+    if (!s.codeModeEnabled) return { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+    return buildDescriptors(tools, this.bridgeShell && s.mode !== "plan" && agent !== "plan")
+  }
+
+  private refreshDescriptors(s: BridgeSession): void {
+    const snapshot = s.contextSnapshot
+    if (snapshot) {
+      s.contextSnapshot = { ...snapshot, ...this.descriptorsFor(s, snapshot.agent, snapshot.tools) }
+    }
+  }
+
   updateContextSnapshot(
     sessionID: string,
     input: {
@@ -762,16 +775,12 @@ export class SessionBridgeManager {
     ) {
       return
     }
-    const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, this.bridgeShell)
-      : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
       agent: input.agent,
       toolSignature,
       tools: input.tools,
-      mcpDescriptors,
-      mcpSafeToOriginal,
+      ...this.descriptorsFor(s, input.agent, input.tools),
     }
   }
 
@@ -952,6 +961,7 @@ export class SessionBridgeManager {
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
+    if (this.bridgeShell) this.refreshDescriptors(s)
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
         await s.proc.setMode(s.acpSessionId, mode)
@@ -967,16 +977,7 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
-    if (s.contextSnapshot) {
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, this.bridgeShell)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-      s.contextSnapshot = {
-        ...s.contextSnapshot,
-        mcpDescriptors,
-        mcpSafeToOriginal,
-      }
-    }
+    this.refreshDescriptors(s)
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
     await this.resetSession(sessionID)
     return this.getState(sessionID)
@@ -1787,9 +1788,9 @@ export class SessionBridgeManager {
       ? opts.find((o) => o.kind === "allow_once")
       : opts.find((o) => o.kind === "allow_once" || o.kind === "allow_always" || o.optionId.includes("allow")) ?? opts[0]
     if (shell && !allowOpt) return { outcome: "cancelled" }
-    const denyOpt = opts.find(
-      (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
-    )
+    const denyOpt = shell
+      ? opts.find((o) => o.kind === "reject_once")
+      : opts.find((o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"))
 
     // Shell requests also go through the normal ACP approval path below.
     if (!shell && toolName.startsWith("mcp_oc_")) {

@@ -148,8 +148,12 @@ It asks the agent to prefer `oc/shell`, start in the foreground by default and s
 No `AGENTS.md` changes are needed. This is a preference: `agy` can still choose `run_command`.
 Only `oc/shell` commands get OpenCode controls. Set `ANTIGRAVITY_ACP_PREAMBLE=off` to keep the tool available without the hint or file preamble.
 
-The option defaults to `[]`. Only `shell` is supported. Pure ACP stays unchanged, and the bridge rejects shell calls in Plan mode.
+The option defaults to `[]`. Only `shell` is supported. Pure ACP stays unchanged.
+Both the OpenCode Plan agent and ACP Plan mode hide and block `oc/shell`. When shell availability changes,
+the next turn refreshes the ACP session and its cached tool list. Returning to Build with the shell available restores the hint.
 OpenCode runs bridged commands with its own shell permissions and returns the tool result to Antigravity.
+In Ask or Accept edits mode, you may see two prompts: one for the ACP request and one for the OpenCode `shell` rule.
+These checks are independent. The bridge only selects one-time ACP approvals or refusals for `oc/shell`.
 Review your OpenCode `shell` rules before enabling this option, especially if you rely on the Antigravity sandbox.
 
 ## Native tool names
