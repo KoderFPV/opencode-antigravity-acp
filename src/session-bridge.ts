@@ -499,8 +499,8 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
-    const nativeTools = ctx.options?.bridgeNativeTools
-    this.bridgeShell = Array.isArray(nativeTools) && nativeTools.includes("shell")
+    const { bridgeNativeTools = ["shell"] } = ctx.options ?? {}
+    this.bridgeShell = Array.isArray(bridgeNativeTools) && bridgeNativeTools.includes("shell")
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }

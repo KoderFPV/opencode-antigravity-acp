@@ -188,14 +188,14 @@ describe("McpRelayServer", () => {
   })
 })
 
-describe("Opt-in OpenCode shell", () => {
+describe("OpenCode shell in Code Mode", () => {
   const tool = { description: "local tool", input: { type: "object" } }
   const tools = { shell: tool, bash: tool, edit: tool, read: tool, execute: tool }
   const rawInput = { ServerName: "oc", ToolName: "shell", Arguments: { command: "pwd" } }
 
-  function setup(option: unknown) {
+  function setup(option?: unknown) {
     const ctx = makeMockCtx()
-    ctx.options = { bridgeNativeTools: option }
+    if (option !== undefined) ctx.options = { bridgeNativeTools: option }
     const bridge = new SessionBridgeManager(ctx, ctx.location.directory)
     bridge.updateContextSnapshot("s", { systemText: "", agent: "build", tools })
     const session = (bridge as any).sessions.get("s")
@@ -203,18 +203,30 @@ describe("Opt-in OpenCode shell", () => {
     return { bridge, session, names, ctx }
   }
 
-  test("only explicit shell opt-in changes the Code Mode catalog", async () => {
-    for (const option of [undefined, true, "shell", ["bash", "edit"]]) {
+  test("empty, invalid and unsupported lists disable shell bridging", async () => {
+    for (const option of [[], null, true, false, "shell", ["bash", "edit"]]) {
       const { bridge, names } = setup(option)
       expect(names()).toEqual(["execute"])
       await bridge.disposeAll()
     }
-    const { bridge, names } = setup(["shell", "read"])
+  })
+
+  test("only shell is enabled among shadowed tools by default and after a Pure ACP round trip", async () => {
+    const { bridge, names } = setup()
     try {
       expect(names()).toEqual(["shell", "execute"])
       await bridge.setCodeMode("s", false)
       expect(names()).toEqual([])
       await bridge.setCodeMode("s", true)
+      expect(names()).toEqual(["shell", "execute"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("explicit shell selection still ignores other shadowed tools", async () => {
+    const { bridge, names } = setup(["shell", "read"])
+    try {
       expect(names()).toEqual(["shell", "execute"])
     } finally {
       await bridge.disposeAll()
