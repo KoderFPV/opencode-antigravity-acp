@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import type { AcpContentBlock, AcpProcess } from "../src/acp-client.js"
+import type { AcpContentBlock, AcpPermissionOption, AcpPermissionRequestParams, AcpProcess, AcpProcessOptions } from "../src/acp-client.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 import { isShellRelay, ShellBridge } from "../src/shell-bridge.js"
 
@@ -23,6 +23,7 @@ afterEach(() => {
 function setup(option?: unknown, preamble?: string) {
   const prompts: (readonly AcpContentBlock[])[] = []
   const sessions: string[] = []
+  let onPermissionRequest: AcpProcessOptions["onPermissionRequest"]
   const ctx = {
     options: option === undefined ? {} : { bridgeNativeTools: option },
     storage: { get: () => Effect.succeed(undefined), set: () => Effect.void, remove: () => Effect.void },
@@ -31,9 +32,9 @@ function setup(option?: unknown, preamble?: string) {
   }
   const bridge = new SessionBridgeManager(ctx as never, "/workspace", undefined, {
     readPreamble: () => preamble,
-    createProc: () => ({
+    createProc: (options) => ({
       isClosed: false,
-      initialize: async () => {},
+      initialize: async () => { onPermissionRequest = options.onPermissionRequest },
       authenticate: async () => {},
       newSession: async ({ cwd }: { cwd: string }) => {
         expect(cwd).toBe("/workspace")
@@ -62,7 +63,11 @@ function setup(option?: unknown, preamble?: string) {
     headers: { "x-opencode-session-id": "s" },
     prompt: [{ role: "user", content: [text(message)] }],
   })
-  return { bridge, session, names, ctx, snapshot, prompts, sessions, send }
+  const requestPermission = (params: AcpPermissionRequestParams) => {
+    if (!onPermissionRequest) throw new Error("Missing ACP permission handler")
+    return onPermissionRequest(params)
+  }
+  return { bridge, session, names, ctx, snapshot, prompts, sessions, send, requestPermission }
 }
 
 describe("OpenCode shell in Code Mode", () => {
@@ -121,16 +126,17 @@ describe("OpenCode shell in Code Mode", () => {
 
   test("unavailable shell is absent from the catalog and rejects approval and direct calls", async () => {
     for (const state of ["disabled", "pure", "missing", "plan", "plan-agent"]) {
-      const { bridge, session, snapshot } = setup(state === "disabled" ? [] : ["shell"])
+      const { bridge, session, snapshot, send, requestPermission } = setup(state === "disabled" ? [] : ["shell"])
       if (state === "pure") await bridge.setCodeMode("s", false)
       if (state === "missing") snapshot("build", {})
       if (state === "plan") await bridge.setMode("s", "plan")
       if (state === "plan-agent") snapshot("plan")
-      session.activeTurn = { promptSettled: false }
       try {
+        await send("Start session")
+        session.activeTurn = { promptSettled: false }
         expect(session.contextSnapshot.mcpDescriptors.map((t: { name: string }) => t.name)).not.toContain("shell")
         for (const name of ["mcp_oc_shell", "call_mcp_tool"]) {
-          expect(await (bridge as any).handlePermissionRequest(session, {
+          expect(await requestPermission({
             toolCall: { name, rawInput },
             options: [{ kind: "allow_once", optionId: "once" }],
           })).toEqual({ outcome: "cancelled" })
@@ -145,14 +151,15 @@ describe("OpenCode shell in Code Mode", () => {
   })
 
   test.each(["mcp_oc_shell", "call_mcp_tool"])("%s only selects one-time approvals and refusals", async (name) => {
-    const { bridge, session, ctx } = setup(["shell"])
+    const { bridge, session, ctx, send, requestPermission } = setup(["shell"])
     session.mode = "default"
-    const request = (options: unknown[]) => (bridge as any).handlePermissionRequest(session, {
+    const request = (options: AcpPermissionOption[]) => requestPermission({
       toolCall: { name, rawInput }, options,
     })
     const always = { kind: "allow_always", optionId: "always" }
     const once = { kind: "allow_once", optionId: "once" }
     try {
+      await send("Start session")
       expect(await request([always])).toEqual({ outcome: "cancelled" })
       expect(await request([always, once])).toEqual({ outcome: "selected", optionId: "once" })
       ctx.permission.assert = () => Effect.fail(new Error("denied"))

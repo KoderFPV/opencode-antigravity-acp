@@ -19,8 +19,6 @@ import {
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
-  type AcpPermissionOutcome,
-  type AcpPermissionRequestParams,
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
@@ -35,18 +33,26 @@ import {
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
-import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import { McpRelayServer, type McpCallToolResult } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
+import { handlePermissionRequest } from "./permission-bridge.js"
 import { readAcpPreamble } from "./preamble.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
-import { isShellRelay, SHELL_DESCRIPTION, ShellBridge } from "./shell-bridge.js"
+import { isShellRelay, ShellBridge } from "./shell-bridge.js"
+import {
+  acpToolsSignatureFor,
+  OPENCODE_QUESTION_TOOL,
+  refreshDescriptors,
+  snapshotFor,
+  type SessionContextSnapshot,
+  type ToolContext,
+} from "./tool-catalog.js"
 
-/** OpenCode's built-in tool that asks the user questions. */
-const OPENCODE_QUESTION_TOOL = "question"
+export type { SessionContextSnapshot } from "./tool-catalog.js"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -68,31 +74,6 @@ class StaleAcpStartError extends Error {
     super("ACP session start superseded by a mode change; retrying")
     this.name = "StaleAcpStartError"
   }
-}
-
-const NATIVE_SHADOWED_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "multiedit",
-  "apply_patch",
-  "bash",
-  "shell",
-  "grep",
-  "glob",
-  "ls",
-  "list",
-  // agy's own ask_question is bridged to this tool, so don't offer it twice.
-  OPENCODE_QUESTION_TOOL,
-])
-
-export interface SessionContextSnapshot {
-  readonly systemText: string
-  readonly agent: string
-  readonly toolSignature: string
-  readonly tools: Record<string, { readonly description: string; readonly input: any }>
-  readonly mcpSafeToOriginal: Map<string, string>
-  readonly mcpDescriptors: McpToolDescriptor[]
 }
 
 export interface SessionPublicState {
@@ -366,65 +347,6 @@ function buildUsage(
       reasoning,
     },
   }
-}
-
-function sanitizeMcpToolName(name: string, used: Set<string>): string {
-  let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-  if (!base) base = "tool"
-  let candidate = base
-  let n = 2
-  while (used.has(candidate)) {
-    candidate = `${base}_${n++}`
-  }
-  used.add(candidate)
-  return candidate
-}
-
-function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
-  const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
-  if (toolName === "subagent") {
-    return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
-  }
-  if (toolName === "execute") {
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to inspect hidden MCP and workspace tool namespaces.`
-  }
-  return base
-}
-
-function buildDescriptors(
-  tools: Record<string, { readonly description: string; readonly input: any }>,
-  bridgeShell: boolean,
-): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
-  const used = new Set<string>()
-  const mcpSafeToOriginal = new Map<string, string>()
-  const mcpDescriptors: McpToolDescriptor[] = []
-
-  for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
-    if (NATIVE_SHADOWED_TOOLS.has(toolName) && !(bridgeShell && toolName === "shell")) continue
-    const safeName = sanitizeMcpToolName(toolName, used)
-    mcpSafeToOriginal.set(safeName, toolName)
-    mcpDescriptors.push({
-      name: safeName,
-      description: toolName === "shell" ? SHELL_DESCRIPTION : enrichMcpToolDescription(toolName, info.description || ""),
-      inputSchema: info.input,
-    })
-  }
-  return { mcpDescriptors, mcpSafeToOriginal }
-}
-
-/**
- * Signature of the MCP tool set that `agy acp` actually sees for a session
- * (`tools/list` is fetched once at session/new and cached per acpSessionId).
- * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
- * warmed empty-list session or a mid-session tool change is detectable.
- */
-function acpToolsSignatureFor(s: BridgeSession): string {
-  if (!s.codeModeEnabled) return "pure"
-  const snap = s.contextSnapshot
-  if (!snap) return "code:__missing__"
-  // Plan can hide the shell even when OpenCode supplies identical tool schemas.
-  return `code:${snap.mcpSafeToOriginal.has("shell")}:${snap.toolSignature}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -716,58 +638,9 @@ export class SessionBridgeManager {
     return s
   }
 
-  private descriptorsFor(s: BridgeSession, agent: string, tools: SessionContextSnapshot["tools"]) {
-    if (!s.codeModeEnabled) return { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-    return buildDescriptors(tools, this.shell.canAdvertise(s, agent))
-  }
-
-  private refreshDescriptors(s: BridgeSession): void {
-    const snapshot = s.contextSnapshot
-    if (snapshot) {
-      s.contextSnapshot = { ...snapshot, ...this.descriptorsFor(s, snapshot.agent, snapshot.tools) }
-    }
-  }
-
-  updateContextSnapshot(
-    sessionID: string,
-    input: {
-      readonly systemText: string
-      readonly agent: string
-      readonly tools: Record<string, { readonly description: string; readonly input: any }>
-    },
-  ): void {
+  updateContextSnapshot(sessionID: string, input: ToolContext): void {
     const s = this.getOrCreateSession(sessionID)
-    // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
-    // description or input schema changed must rebuild the descriptors.
-    const toolSignature = Object.entries(input.tools)
-      .map(([name, info]) => {
-        let schema: string
-        try {
-          const stringified = JSON.stringify(info.input ?? null)
-          schema = typeof stringified === "string" ? stringified : String(typeof info.input)
-        } catch {
-          schema = String(typeof info.input)
-        }
-        return `${name}\0${info.description ?? ""}\0${schema}`
-      })
-      .sort()
-      .join("\0")
-    const prev = s.contextSnapshot
-    if (
-      prev &&
-      prev.systemText === input.systemText &&
-      prev.agent === input.agent &&
-      prev.toolSignature === toolSignature
-    ) {
-      return
-    }
-    s.contextSnapshot = {
-      systemText: input.systemText,
-      agent: input.agent,
-      toolSignature,
-      tools: input.tools,
-      ...this.descriptorsFor(s, input.agent, input.tools),
-    }
+    s.contextSnapshot = snapshotFor(s, input, this.shell)
   }
 
   isCircuitOpen(): boolean {
@@ -831,7 +704,7 @@ export class SessionBridgeManager {
         },
         onPermissionRequest: (params) =>
           holder.owner
-            ? this.handlePermissionRequest(holder.owner, params)
+            ? handlePermissionRequest(this.ctx.permission, this.shell, holder.owner, params)
             : Promise.resolve({ outcome: "cancelled" as const }),
         onElicitation: (params) =>
           holder.owner
@@ -947,7 +820,7 @@ export class SessionBridgeManager {
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
-    if (this.shell.enabled) this.refreshDescriptors(s)
+    if (this.shell.enabled) s.contextSnapshot = refreshDescriptors(s, this.shell)
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
         await s.proc.setMode(s.acpSessionId, mode)
@@ -963,7 +836,7 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
-    this.refreshDescriptors(s)
+    s.contextSnapshot = refreshDescriptors(s, this.shell)
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
     await this.resetSession(sessionID)
     return this.getState(sessionID)
@@ -1520,7 +1393,7 @@ export class SessionBridgeManager {
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+          onPermissionRequest: (params) => handlePermissionRequest(this.ctx.permission, this.shell, s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
@@ -1760,72 +1633,6 @@ export class SessionBridgeManager {
     }
     if (s.proc === proc) s.proc = undefined
     this.notifyChanged(s.sessionID)
-  }
-
-  private async handlePermissionRequest(
-    s: BridgeSession,
-    params: AcpPermissionRequestParams,
-  ): Promise<AcpPermissionOutcome> {
-    const opts = params.options ?? []
-    const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
-    const shellRequest = isShellRelay(toolName, params.toolCall?.rawInput)
-    const choices = shellRequest
-      ? this.shell.permissionOptions(s, opts)
-      : {
-          allowOpt: opts.find(
-            (o) => o.kind === "allow_once" || o.kind === "allow_always" || o.optionId.includes("allow"),
-          ) ?? opts[0],
-          denyOpt: opts.find(
-            (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
-          ),
-        }
-    if (!choices) return { outcome: "cancelled" }
-    const { allowOpt, denyOpt } = choices
-
-    // Shell requests also go through the normal ACP approval path below.
-    if (!shellRequest && toolName.startsWith("mcp_oc_")) {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    }
-
-    if (s.mode === "auto") {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    }
-
-    const title = String(params.toolCall?.title ?? toolName)
-    const resources: string[] = []
-    if (Array.isArray(params.toolCall?.locations)) {
-      for (const loc of params.toolCall.locations) {
-        if (loc?.path) resources.push(loc.path)
-      }
-    }
-    if (resources.length === 0) resources.push(title)
-
-    try {
-      await Effect.runPromise(
-        this.ctx.permission.assert({
-          sessionID: s.sessionID as any,
-          agent: (s.contextSnapshot?.agent ?? "build") as any,
-          action: `antigravity.${params.toolCall?.kind ?? toolName}`,
-          resources,
-          metadata: {
-            tool: toolName,
-            title,
-            rawInput: params.toolCall?.rawInput,
-          },
-        }),
-      )
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    } catch {
-      return denyOpt
-        ? { outcome: "selected", optionId: denyOpt.optionId }
-        : { outcome: "cancelled" }
-    }
   }
 
   private async handleElicitation(
